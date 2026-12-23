@@ -1,6 +1,9 @@
 // Git plumbing on the bare mirror (ADR 5098). No working tree: merge commits are built with `merge-tree --write-tree`
 // and `commit-tree`, so what is pushed is fixed before any check reads PR content.
 import { execFile } from "node:child_process";
+import { unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -102,6 +105,8 @@ export const mergeTree = Effect.fn("TrainGit.mergeTree")(function* (ours: string
   const r = yield* git.run(["merge-tree", "--write-tree", "--no-messages", ours, theirs], { allowFail: true });
   if (r.code === 1 || (r.code !== 0 && /unrelated histories/i.test(r.stderr))) return Option.none<string>();
   if (r.code !== 0) {
+    // git < 2.38 rejects --write-tree/--no-messages with a usage error; fall back to the index-based merge.
+    if (r.code === 129 || /unknown option|usage|invalid option|--write-tree/i.test(r.stderr)) return yield* legacyMergeTree(git, ours, theirs);
     return yield* new GitCommandError({ command: "merge-tree", code: r.code, stderr: r.stderr.trim().slice(0, 500) });
   }
   const tree = r.stdout.split("\n")[0]?.trim() ?? "";
@@ -110,6 +115,43 @@ export const mergeTree = Effect.fn("TrainGit.mergeTree")(function* (ours: string
   }
   return Option.some(tree);
 });
+
+/** git < 2.38 has no `merge-tree --write-tree`; reproduce the same three-way merge in a throwaway index. */
+const legacyMergeTree = (git: Interface, ours: string, theirs: string) =>
+  Effect.gen(function* () {
+    // Inside the mirror: git refuses a read-tree with an index outside the repo when core.bare is set.
+    const gd = yield* git.run(["rev-parse", "--absolute-git-dir"], { allowFail: true });
+    if (gd.code !== 0) {
+      return yield* new GitCommandError({ command: "rev-parse", code: gd.code, stderr: gd.stderr.trim().slice(0, 500) });
+    }
+    const idx = join(gd.stdout.trim(), `.merge-tree-${process.pid}-${Date.now()}.idx`);
+    try {
+      const base = yield* git.run(["merge-base", ours, theirs], { allowFail: true });
+      if (base.code !== 0) {
+        if (/unrelated histories/i.test(base.stderr)) return Option.none<string>();
+        return yield* new GitCommandError({ command: "merge-base", code: base.code, stderr: base.stderr.trim().slice(0, 500) });
+      }
+      const baseSha = base.stdout.split("\n")[0]?.trim() ?? "";
+      if (!OID.test(baseSha)) return yield* new GitParseError({ operation: "mergeBase", detail: "no merge base" });
+      const read = yield* git.run(["read-tree", "-m", baseSha, ours, theirs], {
+        allowFail: true,
+        env: { GIT_INDEX_FILE: idx, GIT_WORK_TREE: tmpdir() },
+      });
+      if (read.code !== 0) {
+        return yield* new GitCommandError({ command: "read-tree", code: read.code, stderr: read.stderr.trim().slice(0, 500) });
+      }
+      const write = yield* git.run(["write-tree"], { allowFail: true, env: { GIT_INDEX_FILE: idx, GIT_WORK_TREE: tmpdir() } });
+      if (write.code === 1 || /unmerged|error building trees/i.test(write.stderr)) return Option.none<string>(); // conflict
+      if (write.code !== 0) {
+        return yield* new GitCommandError({ command: "write-tree", code: write.code, stderr: write.stderr.trim().slice(0, 500) });
+      }
+      const tree = write.stdout.trim();
+      if (!OID.test(tree)) return yield* new GitParseError({ operation: "mergeTree", detail: "read-tree/write-tree: no tree" });
+      return Option.some(tree);
+    } finally {
+      try { unlinkSync(idx); } catch { /* best effort */ }
+    }
+  });
 
 export interface Identity {
   readonly name: string;
